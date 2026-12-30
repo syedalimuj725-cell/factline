@@ -1,0 +1,8 @@
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+server/feed-cache.json
+server/feed-cache.json.tmp
+.DS_Store
