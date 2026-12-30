@@ -1,5 +1,14 @@
 import { useState, useEffect, useRef } from "react";
-import { store } from "./storage.js";
+import { FEED_TTL_MS, BRIEF_TTL_MS, cleanQuery, makeQueue } from "../../shared/core.js";
+import { PROVIDERS, PROVIDER_LIST, fetchTopicFeed, fetchStoryBriefing } from "../../shared/providers.js";
+import {
+  store,
+  loadKeySettings,
+  saveKeySettings,
+  clearKeySettings,
+  loadBriefCache,
+  saveBriefCache,
+} from "./storage.js";
 
 // ── Topics ────────────────────────────────────────────────────────────────────
 const TOPICS = [
@@ -13,9 +22,11 @@ const TOPICS = [
 
 const SOURCE_TIERS = { primary: "WIRE", secondary: "INTL", verify: "INDEPENDENT" }; // colors live in the theme
 
-const AUTO_REFRESH_MS = 5 * 60 * 1000;
-const BOOKMARKS_KEY   = "factline-bookmarks";
-const FEED_CACHE_KEY  = "factline-feed-cache";
+const BOOKMARKS_KEY  = "factline-bookmarks";
+const FEED_CACHE_KEY = "factline-feed-cache";
+
+// One provider request at a time in the browser so switching tabs doesn't trip rate limits.
+const enqueue = makeQueue();
 
 // ── Themes ────────────────────────────────────────────────────────────────────
 const DARK = {
@@ -49,24 +60,6 @@ const LIGHT = {
   toggleIcon:"◑", toggleLabel:"DARK",
 };
 
-// ── API: the server owns prompts, model, key and cost limits ────────────────
-async function apiJSON(res) {
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Server ${res.status}`);
-  return data;
-}
-async function fetchFeed(topic) {
-  return apiJSON(await fetch(`/api/feed/${encodeURIComponent(topic)}`));
-}
-async function fetchBriefing(query) {
-  const data = await apiJSON(await fetch("/api/briefing", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query }),
-  }));
-  return data.result;
-}
-
 function relativeTime(ts) {
   if (!ts) return null;
   const diff  = Date.now() - new Date(ts).getTime();
@@ -80,7 +73,15 @@ function relativeTime(ts) {
   return { label:new Date(ts).toLocaleDateString("en-US",{month:"short",day:"numeric"}), fresh:false };
 }
 
-// ── Feed cache persistence ───────────────────────────────────────────────────
+function formatDateStamp(ts) {
+  try {
+    return new Date(ts).toLocaleDateString("en-US", { month:"short", day:"numeric", year:"numeric" });
+  } catch {
+    return "earlier";
+  }
+}
+
+// ── Per-browser caches (feeds 30m, briefings 15m) ────────────────────────────
 async function loadFeedCache() {
   try {
     if (!store) return {};
@@ -93,15 +94,16 @@ async function saveFeedCache() {
     if (!store) return;
     const toSave = {};
     for (const [k, v] of Object.entries(NEWS_CACHE)) {
-      toSave[k] = { items: v.items, fetchedAt: v.fetchedAt, ttlMs: v.ttlMs };
+      toSave[k] = { items: v.items, fetchedAt: v.fetchedAt, ttlMs: v.ttlMs || FEED_TTL_MS };
     }
     await store.set(FEED_CACHE_KEY, JSON.stringify(toSave));
   } catch {}
 }
 
-// ── Module-level cache (must be declared before buildClusters) ───────────────
-const NEWS_CACHE = {};
-const FETCHING   = new Set();
+const NEWS_CACHE     = {};
+const FETCHING       = new Set();
+const BRIEF_CACHE    = loadBriefCache(BRIEF_TTL_MS);
+const BRIEF_INFLIGHT = new Map();
 
 // ── Cross-topic cluster detection ────────────────────────────────────────────
 const STOP = new Set(["the","and","for","that","this","with","from","have","been","will","they","their","were","also","after","into","than","more","over","about","when","what","who","which","said","says","amid","even","just","last","year","first","its","can"]);
@@ -137,31 +139,38 @@ async function storedBookmarks() {
     if (!store) return [];
     const r = await store.get(BOOKMARKS_KEY);
     return r ? JSON.parse(r.value) : [];
-  } catch(e) { return []; }
+  } catch { return []; }
 }
 async function persistBookmarks(bm) {
   try {
     if (!store) return;
     await store.set(BOOKMARKS_KEY, JSON.stringify(bm));
-  } catch(e) {}
+  } catch {}
 }
 
 // ── Hooks ─────────────────────────────────────────────────────────────────────
-function useWindowWidth() {
-  const [w, setW] = useState(1024);
+function useIsMobile() {
+  const query = "(max-width: 639px)";
+  const [mobile, setMobile] = useState(() => (typeof window !== "undefined" && window.matchMedia ? window.matchMedia(query).matches : false));
   useEffect(() => {
-    const update = () => setW(window.innerWidth);
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia(query);
+    const update = () => setMobile(mq.matches);
     update();
-    window.addEventListener("resize", update);
-    return () => window.removeEventListener("resize", update);
+    if (mq.addEventListener) {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    mq.addListener(update);
+    return () => mq.removeListener(update);
   }, []);
-  return w;
+  return mobile;
 }
 
 function useCountdown(targetTime) {
   const [label, setLabel] = useState("");
   useEffect(() => {
-    if (!targetTime) return;
+    if (!targetTime) { setLabel(""); return; }
     const tick = () => {
       const s = Math.max(0, Math.round((targetTime - Date.now()) / 1000));
       setLabel(`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`);
@@ -171,6 +180,29 @@ function useCountdown(targetTime) {
     return () => clearInterval(id);
   }, [targetTime]);
   return label;
+}
+
+// Modal behavior: move focus in on open, Escape closes, Tab wraps inside, focus returns to opener.
+function useDialog(onClose) {
+  const ref = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const opener = document.activeElement;
+    ref.current?.focus();
+    const onKey = e => {
+      if (e.key === "Escape") return close.current();
+      if (e.key !== "Tab" || !ref.current) return;
+      const f = ref.current.querySelectorAll('button:not(:disabled), a[href], input:not(:disabled), [tabindex]:not([tabindex="-1"])');
+      if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("keydown", onKey); opener?.focus?.(); };
+  }, []);
+  return ref;
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
@@ -201,6 +233,229 @@ function SourceGroup({ label, sources, T }) {
   );
 }
 
+// ── SettingsPanel (BYOK provider picker, key, optional model, remember/forget) ─
+function SettingsPanel({ settings, promptMsg, onSave, onForget, onClose, T, isMobile }) {
+  const [vis, setVis] = useState(false);
+  const [provider, setProvider] = useState(settings.provider || "claude");
+  const [apiKey, setApiKey] = useState(settings.apiKey || "");
+  const [models, setModels] = useState(() => ({ ...(settings.models || {}) }));
+  const [remember, setRemember] = useState(Boolean(settings.remember));
+
+  useEffect(() => { const t = setTimeout(() => setVis(true), 20); return () => clearTimeout(t); }, []);
+  const dialogRef = useDialog(onClose);
+  const activeMeta = PROVIDERS[provider] || PROVIDERS.claude;
+  const w = isMobile ? "100vw" : "440px";
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    onSave({ provider, apiKey: apiKey.trim(), models, remember });
+  }
+
+  function handleForget() {
+    setApiKey("");
+    setRemember(false);
+    onForget();
+  }
+
+  return (
+    <div
+      onClick={e => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position:"fixed", inset:0, zIndex:220, background:"rgba(0,0,0,0.55)", opacity:vis?1:0, transition:"opacity 0.25s" }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        tabIndex={-1}
+        style={{ outline:"none", position:"absolute", right:0, top:0, bottom:0, width:w, maxWidth:"100vw", background:T.bgPanel, borderLeft:`1px solid ${T.borderNav}`, display:"flex", flexDirection:"column", transform:vis?"translateX(0)":"translateX(60px)", transition:"transform 0.3s cubic-bezier(0.16,1,0.3,1)" }}
+      >
+        <div style={{ padding:"18px 20px", borderBottom:`1px solid ${T.borderNav}`, display:"flex", justifyContent:"space-between", alignItems:"center", flexShrink:0 }}>
+          <div>
+            <span id="settings-title" style={{ fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.accent, letterSpacing:"0.18em", fontWeight:700 }}>API KEY SETTINGS</span>
+            <p style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textDim, marginTop:"3px", letterSpacing:"0.05em" }}>Bring your own key · direct browser calls</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            style={{ color:T.textDim, fontSize:"20px", lineHeight:1, minWidth:"44px", minHeight:"44px", display:"inline-flex", alignItems:"center", justifyContent:"center", transition:"color 0.15s" }}
+            onMouseEnter={e => e.currentTarget.style.color=T.text}
+            onMouseLeave={e => e.currentTarget.style.color=T.textDim}
+          >×</button>
+        </div>
+
+        <form onSubmit={handleSubmit} style={{ flex:1, overflowY:"auto", padding:"18px 20px 28px", display:"flex", flexDirection:"column", gap:"18px" }}>
+          {promptMsg && (
+            <div style={{ padding:"10px 12px", background:T.accentBg, border:`1px solid ${T.accentBorder}`, borderRadius:"3px" }}>
+              <p style={{ margin:0, fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.accent, lineHeight:1.5 }}>{promptMsg}</p>
+            </div>
+          )}
+
+          {/* Provider picker */}
+          <div>
+            <SectionLabel T={T}>PROVIDER</SectionLabel>
+            <div role="group" aria-label="AI provider" style={{ display:"grid", gridTemplateColumns:"repeat(3, minmax(0, 1fr))", gap:"8px" }}>
+              {PROVIDER_LIST.map(p => {
+                const selected = provider === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => { setProvider(p.id); setApiKey(p.id === settings.provider ? settings.apiKey || "" : ""); }} // never send one provider's key to another
+                    style={{
+                      minHeight:"48px",
+                      padding:"8px 6px",
+                      borderRadius:"3px",
+                      border:`1px solid ${selected ? T.accent : T.border}`,
+                      background:selected ? T.accentBg : T.bgCard,
+                      color:selected ? T.accent : T.text,
+                      fontFamily:"'Courier New',monospace",
+                      fontSize:"11px",
+                      fontWeight:700,
+                      letterSpacing:"0.08em",
+                      display:"flex",
+                      flexDirection:"column",
+                      alignItems:"center",
+                      justifyContent:"center",
+                      gap:"3px",
+                      transition:"all 0.15s",
+                    }}
+                  >
+                    <span>{p.label.toUpperCase()}</span>
+                    {p.needsProxy ? (
+                      <span style={{ fontSize:"8px", color:T.yellow, letterSpacing:"0.06em" }}>NEEDS PROXY</span>
+                    ) : (
+                      <span style={{ fontSize:"9px", color:selected ? T.accent : T.textMeta, fontWeight:400 }}>{p.vendor}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* API key input */}
+          <div>
+            <label htmlFor="byok-key" style={{ display:"block", fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textDim, letterSpacing:"0.14em", marginBottom:"8px", fontWeight:700 }}>
+              {activeMeta.label.toUpperCase()} API KEY
+            </label>
+            <input
+              id="byok-key"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={apiKey}
+              onChange={e => setApiKey(e.target.value)}
+              placeholder={activeMeta.keyPlaceholder}
+              style={{
+                width:"100%",
+                minHeight:"44px",
+                padding:"10px 12px",
+                borderRadius:"3px",
+                border:`1px solid ${T.border}`,
+                background:T.bgInput,
+                color:T.textSearch,
+                fontFamily:"'Courier New',monospace",
+                fontSize:"12px",
+              }}
+            />
+          </div>
+
+          {/* Optional model override */}
+          <div>
+            <label htmlFor="byok-model" style={{ display:"block", fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textDim, letterSpacing:"0.14em", marginBottom:"8px", fontWeight:700 }}>
+              MODEL (OPTIONAL)
+            </label>
+            <input
+              id="byok-model"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              value={models[provider] || ""}
+              onChange={e => setModels(prev => ({ ...prev, [provider]: e.target.value }))}
+              placeholder={`Default: ${activeMeta.defaultModel}`}
+              style={{
+                width:"100%",
+                minHeight:"44px",
+                padding:"10px 12px",
+                borderRadius:"3px",
+                border:`1px solid ${T.border}`,
+                background:T.bgInput,
+                color:T.textSearch,
+                fontFamily:"'Courier New',monospace",
+                fontSize:"12px",
+              }}
+            />
+          </div>
+
+          {/* Remember checkbox */}
+          <label style={{ display:"flex", alignItems:"flex-start", gap:"10px", cursor:"pointer", fontSize:"12px", color:T.textSub, lineHeight:1.45 }}>
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={e => setRemember(e.target.checked)}
+              style={{ width:"18px", height:"18px", marginTop:"2px", accentColor:T.accent, flexShrink:0 }}
+            />
+            <span>Remember key on this device (moves key from sessionStorage to localStorage).</span>
+          </label>
+
+          {/* Actions */}
+          <div style={{ display:"flex", gap:"10px", flexWrap:"wrap" }}>
+            <button
+              type="submit"
+              style={{
+                flex:1,
+                minHeight:"44px",
+                padding:"10px 14px",
+                borderRadius:"3px",
+                border:`1px solid ${T.accentBorder}`,
+                background:T.accentBg,
+                color:T.accent,
+                fontFamily:"'Courier New',monospace",
+                fontSize:"11px",
+                fontWeight:700,
+                letterSpacing:"0.12em",
+                transition:"background 0.15s",
+              }}
+              onMouseEnter={e => e.currentTarget.style.background=T.accentBgHover}
+              onMouseLeave={e => e.currentTarget.style.background=T.accentBg}
+            >
+              SAVE SETTINGS
+            </button>
+            <button
+              type="button"
+              onClick={handleForget}
+              style={{
+                minHeight:"44px",
+                padding:"10px 14px",
+                borderRadius:"3px",
+                border:`1px solid ${T.border}`,
+                background:"transparent",
+                color:T.textMeta,
+                fontFamily:"'Courier New',monospace",
+                fontSize:"11px",
+                fontWeight:700,
+                letterSpacing:"0.1em",
+                transition:"all 0.15s",
+              }}
+              onMouseEnter={e => { e.currentTarget.style.borderColor=T.badge.LOW.color; e.currentTarget.style.color=T.badge.LOW.color; }}
+              onMouseLeave={e => { e.currentTarget.style.borderColor=T.border; e.currentTarget.style.color=T.textMeta; }}
+            >
+              FORGET KEY
+            </button>
+          </div>
+
+          {/* Privacy note */}
+          <div style={{ padding:"12px 14px", background:T.bgCard, border:`1px solid ${T.border}`, borderRadius:"3px", fontSize:"11px", fontFamily:"'Georgia',serif", color:T.textSub, lineHeight:1.6 }}>
+            Your key stays in this browser and goes straight to <span style={{ fontFamily:"'Courier New',monospace", color:T.text }}>{activeMeta.endpoint.replace("https://", "")}</span>. It is never sent to Factline&apos;s server.
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 // ── NewsCard ──────────────────────────────────────────────────────────────────
 function NewsCard({ item, index, onDetails, T, isLatest, isBookmarked, onBookmark, clusterTopics, isMobile }) {
   const [visible, setVisible] = useState(false);
@@ -222,7 +477,6 @@ function NewsCard({ item, index, onDetails, T, isLatest, isBookmarked, onBookmar
         <div style={{ display:"flex", alignItems:"flex-start", gap:"6px", flex:1, flexWrap:"wrap" }}>
           {isLatest && <span style={{ fontSize:"9px", fontFamily:"'Courier New',monospace", fontWeight:700, letterSpacing:"0.15em", color:T.accent, background:T.accentBg, border:`1px solid ${T.accentBorder}`, padding:"3px 7px", borderRadius:"2px", whiteSpace:"nowrap", flexShrink:0, animation:"pulse 2s ease-in-out infinite" }}>LATEST</span>}
           {item.developing && <span style={{ fontSize:"9px", fontFamily:"'Courier New',monospace", fontWeight:700, letterSpacing:"0.15em", color:T.yellow, background:T.yellowBg, border:`1px solid ${T.yellow}44`, padding:"3px 7px", borderRadius:"2px", whiteSpace:"nowrap", flexShrink:0, animation:"pulse 2s ease-in-out infinite" }}>DEVELOPING</span>}
-          {/* Cross-topic cluster badge */}
           {clusterTopics?.length > 0 && (
             <span style={{ fontSize:"9px", fontFamily:"'Courier New',monospace", color:T.purple, background:T.purpleBg, border:`1px solid ${T.purple}44`, padding:"3px 7px", borderRadius:"2px", whiteSpace:"nowrap", flexShrink:0, letterSpacing:"0.1em" }}>
               ⬡ {clusterTopics.map(t => TOPICS.find(x=>x.id===t)?.label||t).join(" · ")}
@@ -231,7 +485,6 @@ function NewsCard({ item, index, onDetails, T, isLatest, isBookmarked, onBookmar
         </div>
         <div style={{ display:"flex", alignItems:"center", gap:"8px", flexShrink:0 }}>
           <ConfidenceBadge level={item.confidence} T={T} />
-          {/* Bookmark button */}
           <button
             onClick={e => { e.stopPropagation(); onBookmark(item); }}
             title={isBookmarked ? "Remove bookmark" : "Save story"}
@@ -268,30 +521,6 @@ function NewsCard({ item, index, onDetails, T, isLatest, isBookmarked, onBookmar
   );
 }
 
-// Modal behavior: move focus in on open, Escape closes, focus returns to the opener.
-function useDialog(onClose) {
-  const ref = useRef(null);
-  const close = useRef(onClose);
-  close.current = onClose;
-  useEffect(() => {
-    const opener = document.activeElement;
-    ref.current?.focus();
-    const onKey = e => {
-      if (e.key === "Escape") return close.current();
-      if (e.key !== "Tab" || !ref.current) return;
-      // Keep Tab inside the open dialog.
-      const f = ref.current.querySelectorAll('button, a[href], input, [tabindex]:not([tabindex="-1"])');
-      if (!f.length) return;
-      const first = f[0], last = f[f.length - 1];
-      if (e.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("keydown", onKey); opener?.focus?.(); };
-  }, []);
-  return ref;
-}
-
 // ── BookmarksPanel ────────────────────────────────────────────────────────────
 function BookmarksPanel({ bookmarks, onRemove, onClearAll, onDetails, onClose, T, isMobile }) {
   const [vis, setVis] = useState(false);
@@ -305,7 +534,6 @@ function BookmarksPanel({ bookmarks, onRemove, onClearAll, onDetails, onClose, T
       style={{ position:"fixed", inset:0, zIndex:200, background:"rgba(0,0,0,0.55)", opacity:vis?1:0, transition:"opacity 0.25s" }}
     >
       <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="bm-title" tabIndex={-1} style={{ outline:"none", position:"absolute", right:0, top:0, bottom:0, width:w, maxWidth:"100vw", background:T.bgPanel, borderLeft:`1px solid ${T.borderNav}`, display:"flex", flexDirection:"column", transform:vis?"translateX(0)":"translateX(60px)", transition:"transform 0.3s cubic-bezier(0.16,1,0.3,1)" }}>
-        {/* Header */}
         <div style={{ padding:"18px 20px", borderBottom:`1px solid ${T.borderNav}`, display:"flex", justifyContent:"space-between", alignItems:"center", flexShrink:0 }}>
           <div>
             <div style={{ display:"flex", alignItems:"center", gap:"8px" }}>
@@ -319,7 +547,6 @@ function BookmarksPanel({ bookmarks, onRemove, onClearAll, onDetails, onClose, T
             onMouseLeave={e => e.currentTarget.style.color=T.textDim}>×</button>
         </div>
 
-        {/* List */}
         <div style={{ flex:1, overflowY:"auto", padding:"12px 16px", display:"flex", flexDirection:"column", gap:"8px" }}>
           {bookmarks.length === 0 && (
             <div style={{ padding:"40px 0", textAlign:"center" }}>
@@ -373,7 +600,7 @@ function BookmarksPanel({ bookmarks, onRemove, onClearAll, onDetails, onClose, T
 }
 
 // ── DetailPanel ───────────────────────────────────────────────────────────────
-function DetailPanel({ result, query, loading, error, onClose, T, isMobile }) {
+function DetailPanel({ result, query, loading, error, onClose, onOpenSettings, T, isMobile }) {
   const [vis, setVis] = useState(false);
   useEffect(() => { const t = setTimeout(() => setVis(true), 20); return () => clearTimeout(t); }, []);
   const maxH = isMobile ? "100vh" : "90vh";
@@ -404,7 +631,12 @@ function DetailPanel({ result, query, loading, error, onClose, T, isMobile }) {
           )}
           {error && !loading && (
             <div style={{ padding:"20px", background:T.badge.LOW.bg, border:`1px solid ${T.badge.LOW.color}44`, borderRadius:"4px" }}>
-              <p style={{ color:T.badge.LOW.color, fontFamily:"'Courier New',monospace", fontSize:"12px" }}>{error}</p>
+              <p style={{ color:T.badge.LOW.color, fontFamily:"'Courier New',monospace", fontSize:"12px", margin:0 }}>{error}</p>
+              <button
+                type="button"
+                onClick={() => { onClose(); onOpenSettings(); }}
+                style={{ marginTop:"12px", padding:"8px 14px", border:`1px solid ${T.badge.LOW.color}66`, borderRadius:"2px", color:T.badge.LOW.color, fontSize:"10px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", background:"transparent" }}
+              >OPEN API SETTINGS</button>
             </div>
           )}
           {result && !loading && (
@@ -521,19 +753,27 @@ function Ticker({ items, T }) {
 
 // ── App ───────────────────────────────────────────────────────────────────────
 export default function App() {
-  const width      = useWindowWidth();
-  const isMobile   = width < 640;
+  const isMobile   = useIsMobile();
   const [light, setLight] = useState(false);
   const T = light ? LIGHT : DARK;
 
+  const [byok, setByok] = useState(() => loadKeySettings());
+  const byokRef = useRef(byok);
+  byokRef.current = byok;
+  const hasKey = Boolean(byok.apiKey && byok.apiKey.trim());
+  const activeProviderMeta = PROVIDERS[byok.provider] || PROVIDERS.claude;
+
+  const [settingsOpen,   setSettingsOpen]   = useState(false);
+  const [settingsPrompt, setSettingsPrompt] = useState("");
+
   const [activeTopic,    setActiveTopic]   = useState("world");
   const [newsItems,      setNewsItems]     = useState([]);
-  const [newsLoading,    setNewsLoading]   = useState(true); // true until cache/fetch resolves
+  const [newsLoading,    setNewsLoading]   = useState(false);
   const [newsError,      setNewsError]     = useState(null);
   const [lastUpdated,    setLastUpdated]   = useState(null);
   const [nextRefreshAt,  setNextRefreshAt] = useState(null);
   const [clusters,       setClusters]      = useState({});
-  const [topicStatus,    setTopicStatus]   = useState({}); // per-topic: 'loading'|'ready'|'stale'
+  const [topicStatus,    setTopicStatus]   = useState({});
   const [cacheLoaded,    setCacheLoaded]   = useState(false);
 
   const [bookmarks,      setBookmarks]     = useState([]);
@@ -544,43 +784,83 @@ export default function App() {
   const [searchFocused, setSearchFocused] = useState(false);
   const searchRef = useRef(null);
 
-  const nextRefreshLabel = useCountdown(nextRefreshAt || 0);
+  const nextRefreshLabel = useCountdown(hasKey ? (nextRefreshAt || 0) : 0);
 
-  // ── Startup: restore from storage then prefetch all topics ─────────────────
+  const activeTopicRef = useRef(activeTopic);
+  activeTopicRef.current = activeTopic;
+
+  function activeConfig() {
+    const cur = byokRef.current;
+    return {
+      provider: cur.provider || "claude",
+      apiKey: (cur.apiKey || "").trim(),
+      model: (cur.models && cur.models[cur.provider]) || "",
+    };
+  }
+
+  function openSettings(msg = "") {
+    setSettingsPrompt(msg);
+    setSettingsOpen(true);
+  }
+
+  // ── Startup: restore local cache & bookmarks, then load active topic if key is set ─
   useEffect(() => {
     async function startup() {
-      // Load bookmarks
       const bm = await storedBookmarks();
       setBookmarks(bm);
 
-      // Restore last feed cache from storage → instant display
       const stored = await loadFeedCache();
       const now    = Date.now();
       if (Object.keys(stored).length > 0) {
         for (const [topic, data] of Object.entries(stored)) {
-          NEWS_CACHE[topic] = data;
+          if (Array.isArray(data?.items)) NEWS_CACHE[topic] = data;
         }
-        // Show active topic immediately from cache
-        if (NEWS_CACHE[activeTopicRef.current]) {
-          setNewsItems(NEWS_CACHE[activeTopicRef.current].items);
-          setNextRefreshAt(NEWS_CACHE[activeTopicRef.current].fetchedAt + (NEWS_CACHE[activeTopicRef.current].ttlMs || AUTO_REFRESH_MS));
+        const t = activeTopicRef.current;
+        if (NEWS_CACHE[t]) {
+          setNewsItems(NEWS_CACHE[t].items);
+          setLastUpdated(new Date(NEWS_CACHE[t].fetchedAt));
+          setNextRefreshAt(NEWS_CACHE[t].fetchedAt + (NEWS_CACHE[t].ttlMs || FEED_TTL_MS));
         }
         setClusters(buildClusters());
       }
-      // If we have cached content for active topic, stop showing spinner immediately
-      if (NEWS_CACHE[activeTopicRef.current]) {
-        setNewsLoading(false);
-      }
       setCacheLoaded(true);
 
-      // Only the active topic loads now; others load when opened, so a visit costs one call, not six.
       const t = activeTopicRef.current;
       const cached = NEWS_CACHE[t];
-      if (!cached || now - cached.fetchedAt > (cached.ttlMs || AUTO_REFRESH_MS)) await loadNews(t, true, !!cached);
+      if (!byokRef.current.apiKey) return;
+      if (!cached || now - cached.fetchedAt > (cached.ttlMs || FEED_TTL_MS)) {
+        await loadNews(t, true, !!cached);
+      }
     }
     startup();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── Settings actions ────────────────────────────────────────────────────────
+  function handleSaveSettings(next) {
+    saveKeySettings(next);
+    setByok(next);
+    byokRef.current = next;
+    setSettingsOpen(false);
+    setSettingsPrompt("");
+    setNewsError(null);
+    if (next.apiKey) {
+      const t = activeTopicRef.current;
+      const cached = NEWS_CACHE[t];
+      const stale = !cached || Date.now() - cached.fetchedAt > (cached.ttlMs || FEED_TTL_MS);
+      if (stale) loadNews(t, true, !!cached);
+    }
+  }
+
+  function handleForgetKey() {
+    clearKeySettings();
+    setByok(prev => {
+      const next = { ...prev, apiKey: "", remember: false };
+      byokRef.current = next;
+      return next;
+    });
+    setNewsError(null);
+  }
 
   // ── Toggle bookmark ─────────────────────────────────────────────────────────
   function toggleBookmark(item) {
@@ -607,14 +887,19 @@ export default function App() {
     });
   }
 
-  // ── Fetch news ──────────────────────────────────────────────────────────────
-  // background=true: silent fetch, no spinner, updates view only if topic is active
+  // ── Fetch news directly from chosen provider (queued, cached 30m per browser) ─
   async function loadNews(topic, force = false, background = false) {
+    const cfg = activeConfig();
     if (!force && NEWS_CACHE[topic]) {
       if (topic === activeTopicRef.current) {
         setNewsItems(NEWS_CACHE[topic].items);
-        setNextRefreshAt(NEWS_CACHE[topic].fetchedAt + (NEWS_CACHE[topic].ttlMs || AUTO_REFRESH_MS));
+        setLastUpdated(new Date(NEWS_CACHE[topic].fetchedAt));
+        setNextRefreshAt(NEWS_CACHE[topic].fetchedAt + (NEWS_CACHE[topic].ttlMs || FEED_TTL_MS));
       }
+      return;
+    }
+    if (!cfg.apiKey) {
+      if (!background) openSettings("Add an API key to fetch live stories.");
       return;
     }
     if (FETCHING.has(topic)) {
@@ -628,20 +913,19 @@ export default function App() {
       setNewsError(null);
     }
     try {
-      const { items, fetchedAt, ttlMs } = await fetchFeed(topic);
-      NEWS_CACHE[topic] = { items, fetchedAt, ttlMs };
+      const { items, fetchedAt } = await enqueue(() => fetchTopicFeed(cfg, topic));
+      NEWS_CACHE[topic] = { items, fetchedAt, ttlMs: FEED_TTL_MS };
       saveFeedCache();
       setClusters(buildClusters());
       setTopicStatus(s => ({ ...s, [topic]: "ready" }));
-      // Only update the visible feed if this is the active topic
       if (topic === activeTopicRef.current) {
         setNewsItems(items);
         setLastUpdated(new Date(fetchedAt));
-        setNextRefreshAt(fetchedAt + (ttlMs || AUTO_REFRESH_MS));
-        setNewsLoading(false); // always stop spinner when active topic finishes
+        setNextRefreshAt(fetchedAt + FEED_TTL_MS);
+        setNewsLoading(false);
         setNewsError(null);
       }
-    } catch(e) {
+    } catch (e) {
       setTopicStatus(s => ({ ...s, [topic]: "error" }));
       if (topic === activeTopicRef.current) {
         setNewsLoading(false);
@@ -652,56 +936,113 @@ export default function App() {
     }
   }
 
-  const activeTopicRef = useRef(activeTopic);
-  activeTopicRef.current = activeTopic;
-
-  // Auto-refresh — background refresh keeps cache warm across all topics
+  // Auto-refresh active topic when stale (only when tab visible and a key is set)
   useEffect(() => {
     const id = setInterval(() => {
-      // Ask the server for the active topic only; it refreshes its own cache
-      if (document.visibilityState === "visible") loadNews(activeTopicRef.current, true, true);
-    }, AUTO_REFRESH_MS);
+      const t = activeTopicRef.current;
+      const cached = NEWS_CACHE[t];
+      if (document.visibilityState !== "visible" || !byokRef.current.apiKey) return;
+      if (!cached || Date.now() - cached.fetchedAt > (cached.ttlMs || FEED_TTL_MS)) {
+        loadNews(t, true, !!cached);
+      }
+    }, 60_000);
     return () => clearInterval(id);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Topic switch — show cache immediately, refresh stale in background
+  // Topic switch — show browser cache immediately; fetch if key is set and missing/stale
   useEffect(() => {
-    if (!cacheLoaded) return; // let startup effect handle initial load
+    if (!cacheLoaded) return;
     setNewsError(null);
+    setNewsLoading(false);
     if (NEWS_CACHE[activeTopic]) {
-      // Show cached data instantly
       setNewsItems(NEWS_CACHE[activeTopic].items);
-      setNextRefreshAt(NEWS_CACHE[activeTopic].fetchedAt + (NEWS_CACHE[activeTopic].ttlMs || AUTO_REFRESH_MS));
+      setLastUpdated(new Date(NEWS_CACHE[activeTopic].fetchedAt));
+      setNextRefreshAt(NEWS_CACHE[activeTopic].fetchedAt + (NEWS_CACHE[activeTopic].ttlMs || FEED_TTL_MS));
       const elapsed = Date.now() - NEWS_CACHE[activeTopic].fetchedAt;
-      if (elapsed > (NEWS_CACHE[activeTopic].ttlMs || AUTO_REFRESH_MS)) {
-        // Stale: refresh silently in background, user still sees old data
-        loadNews(activeTopic, true, /* background= */ true);
+      if (byokRef.current.apiKey && elapsed > (NEWS_CACHE[activeTopic].ttlMs || FEED_TTL_MS)) {
+        loadNews(activeTopic, true, true);
       }
     } else {
-      // Nothing cached — show spinner and fetch
       setNewsItems([]);
-      loadNews(activeTopic, false, false);
+      setNextRefreshAt(null);
+      if (byokRef.current.apiKey) loadNews(activeTopic, false, false);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTopic, cacheLoaded]);
 
-  // Detail panel
+  // Detail panel — browser-direct briefing with 15m per-browser cache + AbortController
   const detailReqRef = useRef(0);
-  async function openDetails(query) {
+  const detailAbortRef = useRef(null);
+  const detailKeyRef = useRef(null);
+
+  function closeDetails() {
+    detailReqRef.current++;
+    if (detailAbortRef.current) {
+      detailAbortRef.current.abort();
+      detailAbortRef.current = null;
+    }
+    if (detailKeyRef.current) {
+      BRIEF_INFLIGHT.delete(detailKeyRef.current);
+      detailKeyRef.current = null;
+    }
+    setPanel(prev => ({ ...prev, open:false, loading:false }));
+  }
+
+  async function openDetails(rawQuery) {
+    const query = cleanQuery(rawQuery);
+    if (!query) return;
+
+    const key = query.toLowerCase();
+    const hit = BRIEF_CACHE[key];
+    if (hit && Date.now() - hit.at < BRIEF_TTL_MS) {
+      setPanel({ open:true, query, result:hit.result, loading:false, error:null });
+      setSearchQuery("");
+      return;
+    }
+
+    const cfg = activeConfig();
+    if (!cfg.apiKey) {
+      openSettings("Add an API key to generate a sourced briefing.");
+      return;
+    }
+
     const req = ++detailReqRef.current;
+    if (detailAbortRef.current) detailAbortRef.current.abort();
+    if (detailKeyRef.current) BRIEF_INFLIGHT.delete(detailKeyRef.current);
+    const ac = new AbortController();
+    detailAbortRef.current = ac;
+    detailKeyRef.current = key;
+
     setPanel({ open:true, query, result:null, loading:true, error:null });
     setSearchQuery("");
+
     try {
-      const result = await fetchBriefing(query);
+      let p = BRIEF_INFLIGHT.get(key);
+      if (!p) {
+        p = enqueue(() => fetchStoryBriefing(cfg, query, { signal: ac.signal }))
+          .then(result => {
+            BRIEF_CACHE[key] = { result, at: Date.now() };
+            saveBriefCache(BRIEF_CACHE);
+            return result;
+          })
+          .finally(() => BRIEF_INFLIGHT.delete(key));
+        BRIEF_INFLIGHT.set(key, p);
+      }
+      const result = await p;
       if (req === detailReqRef.current) setPanel(prev => ({ ...prev, result, loading:false }));
-    } catch(e) {
-      if (req === detailReqRef.current) setPanel(prev => ({ ...prev, loading:false, error:`Could not load briefing: ${e.message}` }));
+    } catch (e) {
+      if (req === detailReqRef.current) {
+        setPanel(prev => ({ ...prev, loading:false, error:e.message || "Could not load briefing." }));
+      }
     }
   }
 
   function refreshTopic() {
-    // Cached stories stay on screen while the refresh runs, so a failed refresh never leaves a blank feed.
+    if (!byokRef.current.apiKey) {
+      openSettings("Add an API key to refresh stories.");
+      return;
+    }
     setNewsError(null);
     loadNews(activeTopic, true);
   }
@@ -718,6 +1059,7 @@ export default function App() {
   });
   const allHeadlines = Object.values(NEWS_CACHE).flatMap(c => c.items || []);
   const activeMeta   = TOPICS.find(t => t.id === activeTopic);
+  const activeCached = NEWS_CACHE[activeTopic];
 
   // ── Render ──────────────────────────────────────────────────────────────────
   return (
@@ -739,24 +1081,29 @@ export default function App() {
       <header style={{ padding:isMobile?"12px 16px":"16px 32px", borderBottom:`1px solid ${T.borderNav}`, background:T.bgHeader, display:"flex", flexDirection:isMobile?"column":"row", gap:isMobile?"10px":"16px", alignItems:isMobile?"stretch":"center" }}>
 
         {/* Top row on mobile: logo + controls */}
-        <div style={{ display:"flex", alignItems:"center", gap:"10px" }}>
+        <div style={{ display:"flex", alignItems:"center", gap:"8px", flexWrap:"wrap" }}>
           <span style={{ fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.accent, letterSpacing:"0.2em", fontWeight:700 }}>FACTLINE</span>
           <span style={{ width:"6px", height:"6px", borderRadius:"50%", background:T.accent, display:"inline-block", animation:"pulse 2s ease-in-out infinite" }} />
           <span style={{ fontSize:"10px", color:T.textFaint, fontFamily:"'Courier New',monospace", letterSpacing:"0.1em" }}>NO SPIN</span>
 
-          {/* Mobile: controls in same row */}
           {isMobile && (
-            <div style={{ marginLeft:"auto", display:"flex", alignItems:"center", gap:"8px" }}>
-              {/* Bookmark button mobile */}
+            <div style={{ marginLeft:"auto", display:"flex", alignItems:"center", gap:"6px" }}>
+              <button
+                onClick={() => openSettings()}
+                aria-label={hasKey ? `API key settings (${activeProviderMeta.label})` : "Add API key"}
+                style={{ display:"flex", alignItems:"center", gap:"5px", padding:"6px 10px", borderRadius:"3px", border:`1px solid ${hasKey ? T.accentBorder : T.accent}`, background:hasKey ? T.accentBg : "transparent", color:T.accent, fontSize:"10px", fontFamily:"'Courier New',monospace", letterSpacing:"0.08em", fontWeight:700, transition:"all 0.2s" }}
+              >
+                <span>{hasKey ? activeProviderMeta.label.toUpperCase() : "ADD KEY"}</span>
+              </button>
               <button
                 onClick={() => setBookmarksOpen(true)}
                 aria-label={`Saved stories (${bookmarks.length})`}
-                style={{ display:"flex", alignItems:"center", gap:"5px", padding:"5px 10px", borderRadius:"3px", border:`1px solid ${bookmarks.length?T.yellow:T.border}`, background:bookmarks.length?T.yellowBg:"transparent", color:bookmarks.length?T.yellow:T.textMeta, fontSize:"10px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", fontWeight:700, transition:"all 0.2s" }}
+                style={{ display:"flex", alignItems:"center", gap:"4px", padding:"6px 9px", borderRadius:"3px", border:`1px solid ${bookmarks.length?T.yellow:T.border}`, background:bookmarks.length?T.yellowBg:"transparent", color:bookmarks.length?T.yellow:T.textMeta, fontSize:"10px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", fontWeight:700, transition:"all 0.2s" }}
               >★{bookmarks.length > 0 ? ` ${bookmarks.length}` : ""}</button>
               <button
                 onClick={() => setLight(l => !l)}
                 aria-label="Toggle light and dark theme"
-                style={{ padding:"5px 10px", borderRadius:"3px", border:`1px solid ${T.border}`, background:T.bgCard, color:T.textMeta, fontSize:"13px", transition:"all 0.2s" }}
+                style={{ padding:"6px 9px", borderRadius:"3px", border:`1px solid ${T.border}`, background:T.bgCard, color:T.textMeta, fontSize:"13px", transition:"all 0.2s" }}
               >{T.toggleIcon}</button>
             </div>
           )}
@@ -775,7 +1122,7 @@ export default function App() {
             placeholder="Search any story..."
             aria-label="Search any story"
             maxLength={200}
-            style={{ flex:1, background:"transparent", border:"none", padding:"10px 0", fontSize:"12px", color:T.textSearch, fontFamily:"'Courier New',monospace", letterSpacing:"0.03em" }}
+            style={{ flex:1, minWidth:0, background:"transparent", border:"none", padding:"10px 0", fontSize:"12px", color:T.textSearch, fontFamily:"'Courier New',monospace", letterSpacing:"0.03em" }}
           />
           <button
             onClick={() => searchQuery.trim() && openDetails(searchQuery.trim())}
@@ -790,10 +1137,20 @@ export default function App() {
         {!isMobile && (
           <div style={{ marginLeft:"auto", display:"flex", alignItems:"center", gap:"10px", flexShrink:0 }}>
             <span style={{ fontSize:"10px", color:T.textFaint, fontFamily:"'Courier New',monospace" }}>
-              {lastUpdated ? `UPDATED ${lastUpdated.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}` : "LIVE"}
+              {lastUpdated ? `UPDATED ${lastUpdated.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}` : "BYOK"}
             </span>
 
-            {/* Bookmarks button */}
+            <button
+              onClick={() => openSettings()}
+              aria-label={hasKey ? `API key settings (${activeProviderMeta.label})` : "Add API key"}
+              style={{ display:"flex", alignItems:"center", gap:"7px", padding:"6px 12px", borderRadius:"3px", border:`1px solid ${hasKey ? T.accentBorder : T.accent}`, background:hasKey ? T.accentBg : T.bgCard, color:T.accent, fontSize:"10px", fontFamily:"'Courier New',monospace", letterSpacing:"0.12em", fontWeight:700, transition:"all 0.2s" }}
+              onMouseEnter={e => { e.currentTarget.style.background=T.accentBgHover; }}
+              onMouseLeave={e => { e.currentTarget.style.background=hasKey ? T.accentBg : T.bgCard; }}
+            >
+              <span>{hasKey ? "●" : "+"}</span>
+              <span>{hasKey ? activeProviderMeta.label.toUpperCase() : "ADD KEY"}</span>
+            </button>
+
             <button
               onClick={() => setBookmarksOpen(true)}
               aria-label={`Saved stories (${bookmarks.length})`}
@@ -827,7 +1184,6 @@ export default function App() {
           <button key={t.id} onClick={() => setActiveTopic(t.id)} aria-label={t.label} aria-current={activeTopic===t.id ? "page" : undefined}
             style={{ padding:isMobile?"11px 10px":"13px 16px", fontSize:isMobile?"10px":"11px", letterSpacing:isMobile?"0.05em":"0.12em", fontFamily:"'Courier New',monospace", fontWeight:700, color:activeTopic===t.id?T.textNavActive:T.textNavInact, borderBottom:activeTopic===t.id?`2px solid ${T.accent}`:"2px solid transparent", transition:"all 0.2s", whiteSpace:"nowrap", flexShrink:0, display:"flex", alignItems:"center", gap:"5px" }}>
             {isMobile ? t.icon : `${t.icon} ${t.label.toUpperCase()}`}
-            {/* Loading dot per topic */}
             {topicStatus[t.id] === "loading" && (
               <span style={{ width:"5px", height:"5px", borderRadius:"50%", background:T.accent, display:"inline-block", animation:"pulse 1s ease-in-out infinite", flexShrink:0 }} />
             )}
@@ -848,9 +1204,9 @@ export default function App() {
       {!isMobile && (
         <div style={{ background:T.bgHint, borderBottom:`1px solid ${T.borderHint}`, padding:"7px 32px", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
           <span style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textHint, letterSpacing:"0.08em" }}>
-            READ MORE → for in-depth briefing · ★ to save stories · ⬡ cross-topic stories flagged · auto-refreshes
+            READ MORE → for in-depth briefing · ★ to save stories · ⬡ cross-topic stories flagged · bring your own key
           </span>
-          {nextRefreshAt && (
+          {hasKey && nextRefreshAt && (
             <span style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textFaint, letterSpacing:"0.06em", flexShrink:0, marginLeft:"16px" }}>
               <span style={{ color:T.accent }}>●</span> next refresh {nextRefreshLabel}
             </span>
@@ -867,8 +1223,8 @@ export default function App() {
             <h2 style={{ fontSize:isMobile?"18px":"22px", fontFamily:"'Georgia',serif", fontWeight:700, color:T.text, letterSpacing:"-0.02em" }}>
               {activeMeta?.icon} {activeMeta?.label} News
             </h2>
-            <p style={{ fontSize:"10px", color:T.textDim, fontFamily:"'Courier New',monospace", marginTop:"3px", display:"flex", alignItems:"center", gap:"6px" }}>
-              {isMobile ? "AI-verified · developing first" : "AI-verified · wire-first · cross-referenced · developing stories first"}
+            <p style={{ fontSize:"10px", color:T.textDim, fontFamily:"'Courier New',monospace", marginTop:"3px", display:"flex", alignItems:"center", gap:"6px", flexWrap:"wrap" }}>
+              {isMobile ? "Wire-first · developing first" : "Wire-first · cross-referenced · developing stories first"}
               {topicStatus[activeTopic] === "loading" && NEWS_CACHE[activeTopic] && (
                 <span style={{ fontSize:"9px", color:T.accent, fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", animation:"pulse 1.5s ease-in-out infinite" }}>· REFRESHING</span>
               )}
@@ -881,9 +1237,45 @@ export default function App() {
           )}
         </div>
 
+        {/* Dated banner when showing cached local stories without an active key */}
+        {!hasKey && !newsLoading && currentNews.length > 0 && activeCached?.fetchedAt && (
+          <div style={{ marginBottom:"14px", padding:"12px 16px", background:T.bgCard, border:`1px solid ${T.accentBorder}`, borderRadius:"4px", display:"flex", justifyContent:"space-between", alignItems:"center", gap:"12px", flexWrap:"wrap" }}>
+            <span style={{ fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.textSub }}>
+              Cached from {formatDateStamp(activeCached.fetchedAt)}. Add your own key for today&apos;s news.
+            </span>
+            <button
+              type="button"
+              onClick={() => openSettings()}
+              style={{ minHeight:"36px", padding:"6px 12px", border:`1px solid ${T.accentBorder}`, borderRadius:"3px", background:T.accentBg, color:T.accent, fontSize:"10px", fontFamily:"'Courier New',monospace", fontWeight:700, letterSpacing:"0.1em" }}
+            >ADD KEY</button>
+          </div>
+        )}
+
+        {/* Empty state before a key is entered */}
+        {!hasKey && !newsLoading && !newsError && currentNews.length === 0 && (
+          <div style={{ background:T.bgCard, border:`1px solid ${T.border}`, borderRadius:"4px", padding:isMobile?"24px 18px":"36px 28px" }}>
+            <p style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.accent, letterSpacing:"0.16em", fontWeight:700, marginBottom:"10px" }}>BRING YOUR OWN API KEY</p>
+            <h3 style={{ fontSize:isMobile?"18px":"21px", fontFamily:"'Georgia',serif", fontWeight:700, color:T.text, lineHeight:1.35, marginBottom:"10px" }}>
+              Add an API key to load live {activeMeta?.label.toLowerCase()} news
+            </h3>
+            <p style={{ fontSize:"13.5px", fontFamily:"'Georgia',serif", color:T.textSub, lineHeight:1.7, maxWidth:"56ch", marginBottom:"18px" }}>
+              Choose Claude, OpenAI, or Grok in Settings. Requests go straight from your browser to the provider with web search enabled. Your key stays in sessionStorage by default and is never sent to Factline&apos;s server.
+            </p>
+            <button
+              type="button"
+              onClick={() => openSettings()}
+              style={{ minHeight:"44px", padding:"10px 18px", borderRadius:"3px", border:`1px solid ${T.accentBorder}`, background:T.accentBg, color:T.accent, fontFamily:"'Courier New',monospace", fontSize:"11px", fontWeight:700, letterSpacing:"0.12em", transition:"background 0.15s" }}
+              onMouseEnter={e => e.currentTarget.style.background=T.accentBgHover}
+              onMouseLeave={e => e.currentTarget.style.background=T.accentBg}
+            >OPEN API SETTINGS →</button>
+          </div>
+        )}
+
         {newsLoading && (
           <div style={{ textAlign:"center", padding:"60px 0" }}>
-            <div style={{ fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.textDim, letterSpacing:"0.2em", animation:"pulse 1.5s ease-in-out infinite" }}>SEARCHING FOR DEVELOPING STORIES...</div>
+            <div style={{ fontSize:"11px", fontFamily:"'Courier New',monospace", color:T.textDim, letterSpacing:"0.2em", animation:"pulse 1.5s ease-in-out infinite" }}>
+              SEARCHING WITH {activeProviderMeta.label.toUpperCase()}...
+            </div>
             <div style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textFaint, marginTop:"10px", letterSpacing:"0.1em" }}>AP · REUTERS · AFP · AL JAZEERA · BBC · GUARDIAN · FT</div>
           </div>
         )}
@@ -891,11 +1283,14 @@ export default function App() {
         {newsError && !newsLoading && (
           <div style={{ background:T.badge.LOW.bg, border:`1px solid ${T.badge.LOW.color}44`, borderRadius:"4px", padding:"20px", textAlign:"center" }}>
             <p style={{ color:T.badge.LOW.color, fontSize:"12px", fontFamily:"'Courier New',monospace" }}>{newsError}</p>
-            <button onClick={refreshTopic} style={{ marginTop:"12px", padding:"8px 20px", border:`1px solid ${T.badge.LOW.color}66`, borderRadius:"2px", color:T.badge.LOW.color, fontSize:"11px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", background:"transparent" }}>RETRY</button>
+            <div style={{ marginTop:"12px", display:"flex", justifyContent:"center", gap:"10px", flexWrap:"wrap" }}>
+              <button onClick={refreshTopic} style={{ minHeight:"40px", padding:"8px 18px", border:`1px solid ${T.badge.LOW.color}66`, borderRadius:"2px", color:T.badge.LOW.color, fontSize:"11px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", background:"transparent" }}>RETRY</button>
+              <button onClick={() => openSettings()} style={{ minHeight:"40px", padding:"8px 18px", border:`1px solid ${T.badge.LOW.color}66`, borderRadius:"2px", color:T.badge.LOW.color, fontSize:"11px", fontFamily:"'Courier New',monospace", letterSpacing:"0.1em", background:"transparent" }}>SETTINGS</button>
+            </div>
           </div>
         )}
 
-        {!newsLoading && !newsError && (
+        {!newsLoading && !newsError && currentNews.length > 0 && (
           <div style={{ display:"flex", flexDirection:"column", gap:"10px" }}>
             {currentNews.map((item,i) => {
               const isLatest     = i===0 && item.timestamp && new Date(item.timestamp).getTime()>=todayStart.getTime();
@@ -933,7 +1328,7 @@ export default function App() {
         )}
 
         {/* Mobile: next refresh */}
-        {isMobile && nextRefreshAt && (
+        {isMobile && hasKey && nextRefreshAt && (
           <div style={{ marginTop:"20px", textAlign:"center" }}>
             <span style={{ fontSize:"10px", fontFamily:"'Courier New',monospace", color:T.textFaint }}>
               <span style={{ color:T.accent }}>●</span> next refresh {nextRefreshLabel}
@@ -943,6 +1338,18 @@ export default function App() {
       </main>
 
       {/* Panels */}
+      {settingsOpen && (
+        <SettingsPanel
+          settings={byok}
+          promptMsg={settingsPrompt}
+          onSave={handleSaveSettings}
+          onForget={handleForgetKey}
+          onClose={() => { setSettingsOpen(false); setSettingsPrompt(""); }}
+          T={T}
+          isMobile={isMobile}
+        />
+      )}
+
       {bookmarksOpen && (
         <BookmarksPanel
           bookmarks={bookmarks}
@@ -959,7 +1366,8 @@ export default function App() {
         <DetailPanel
           result={panel.result} query={panel.query}
           loading={panel.loading} error={panel.error}
-          onClose={() => { detailReqRef.current++; setPanel(prev => ({ ...prev, open:false, loading:false })); }}
+          onClose={closeDetails}
+          onOpenSettings={() => openSettings()}
           T={T}
           isMobile={isMobile}
         />
